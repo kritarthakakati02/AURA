@@ -6,6 +6,8 @@ Changes from code_eval.py:
 3. Granular error categories: distinguishes syntax, missing function, wrong name, unsupported syntax, etc.
 4. Clean execution: extracts only permitted function definitions for safe execution
 5. More detailed diagnostic messages preserved in error strings
+6. Test spec validation before execution
+7. Subprocess protocol hardening: enforce exit code 0, validate JSON structure, classify infrastructure errors
 
 Error taxonomy:
 - syntax_error: Invalid Python syntax (parse failure)
@@ -21,16 +23,33 @@ Security note: subprocess timeout and restricted built-ins provide limited defen
 but are NOT a complete security sandbox. Do not treat arbitrary model-generated Python as
 fully isolated. The subprocess can still consume CPU, memory, and has access to the Python
 interpreter's capabilities within the restricted built-in namespace.
+
+Subprocess protocol:
+The child process must:
+1. Exit with code 0 (success)
+2. Output exactly one line of JSON to stdout:
+   - Success: {"passed": [true, false, true, ...]}
+   - Model error: {"error": "ExceptionType: message"}
+
+Protocol violations (infrastructure_error):
+- Non-zero exit code (even if stdout contains valid JSON)
+- Empty stdout
+- Non-JSON output
+- Missing required keys ("passed" or "error")
+- Malformed structure (wrong types, wrong array length)
 """
 
 from __future__ import annotations
 
 import ast
 import json
+import keyword
 import re
 import subprocess
 import sys
 from typing import Any
+
+from benchmarks.evaluation_result import EvaluationResult
 
 MAX_SOURCE_LENGTH = 50_000
 MAX_AST_NODES = 5_000
@@ -80,6 +99,123 @@ except BaseException as exc:
 '''
 
 
+def _validate_test_spec(test_spec: dict[str, Any]) -> EvaluationResult | None:
+    """Validate test specification structure.
+
+    Returns:
+        None if valid
+        EvaluationResult with infrastructure_error if invalid
+    """
+    # Check basic structure
+    if not isinstance(test_spec, dict):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            "infrastructure_error: test_spec must be a dictionary"
+        )
+
+    # Validate function_name
+    if "function_name" not in test_spec:
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            "infrastructure_error: test_spec missing required field 'function_name'"
+        )
+
+    function_name = test_spec["function_name"]
+    if not isinstance(function_name, str):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: function_name must be a string, got {type(function_name).__name__}"
+        )
+
+    if not function_name.isidentifier():
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: function_name '{function_name}' is not a valid Python identifier"
+        )
+
+    if keyword.iskeyword(function_name):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: function_name '{function_name}' is a Python keyword"
+        )
+
+    # Validate cases
+    if "cases" not in test_spec:
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            "infrastructure_error: test_spec missing required field 'cases'"
+        )
+
+    cases = test_spec["cases"]
+    if not isinstance(cases, list):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: test_spec 'cases' must be a list, got {type(cases).__name__}"
+        )
+
+    if not cases:
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            "infrastructure_error: test_spec 'cases' must be a non-empty list"
+        )
+
+    # Validate each case and check argument count consistency
+    arg_counts = set()
+    for i, case in enumerate(cases):
+        if not isinstance(case, dict):
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: test case {i} must be a dictionary"
+            )
+
+        if "args" not in case:
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: test case {i} missing required field 'args'"
+            )
+
+        if "expected" not in case:
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: test case {i} missing required field 'expected'"
+            )
+
+        args = case["args"]
+        if not isinstance(args, list):
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: test case {i} 'args' must be a list"
+            )
+
+        arg_counts.add(len(args))
+
+        # Check JSON serializability
+        try:
+            json.dumps(args)
+        except (TypeError, ValueError) as exc:
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: test case {i} 'args' is not JSON-serializable: {exc}"
+            )
+
+        try:
+            json.dumps(case["expected"])
+        except (TypeError, ValueError) as exc:
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: test case {i} 'expected' is not JSON-serializable: {exc}"
+            )
+
+    # Check for inconsistent argument counts
+    if len(arg_counts) > 1:
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: test cases have inconsistent argument counts: {sorted(arg_counts)}"
+        )
+
+    return None
+
+
 def extract_python_source(response: str) -> str:
     """Extract Python source from model response.
 
@@ -114,33 +250,34 @@ def evaluate_python_response(
     response: str,
     test_spec: dict[str, Any],
     timeout_seconds: float = 2.0,
-) -> tuple[bool, str | None]:
-    """Run allowlisted source in a child interpreter; return pass/failure and detail.
+) -> EvaluationResult:
+    """Run allowlisted source in a child interpreter; return structured result."""
+    # Validate test_spec FIRST
+    validation_error = _validate_test_spec(test_spec)
+    if validation_error is not None:
+        return validation_error
 
-    Returns:
-        (True, None) if all tests pass
-        (False, error_message) if tests fail or evaluation cannot proceed
-
-    Error message categories (see module docstring for taxonomy):
-    - "syntax_error: ..."
-    - "missing_function: ..."
-    - "function_name_mismatch: ..."
-    - "unsupported_syntax: ..."
-    - "execution_error: ..."
-    - "timeout: ..."
-    - "wrong_answer: ..."
-    - "infrastructure_error: ..."
-    """
     source = extract_python_source(response)
-    validated_source, error = _validate_and_extract_source(source, test_spec["function_name"])
-    if error:
-        return False, error
+    validated_source, error_message = _validate_and_extract_source(source, test_spec["function_name"])
+    if error_message:
+        # Parse the error message to create EvaluationResult
+        if error_message.startswith("syntax_error:"):
+            return EvaluationResult.failure("syntax_error", error_message)
+        elif error_message.startswith("missing_function:"):
+            return EvaluationResult.failure("missing_function", error_message)
+        elif error_message.startswith("function_name_mismatch:"):
+            return EvaluationResult.failure("function_name_mismatch", error_message)
+        elif error_message.startswith("unsupported_syntax:"):
+            return EvaluationResult.failure("unsupported_syntax", error_message)
+        else:
+            return EvaluationResult.failure("infrastructure_error", error_message)
 
     payload = {
         "source": validated_source,
         "function_name": test_spec["function_name"],
         "cases": test_spec["cases"],
     }
+
     try:
         completed = subprocess.run(
             [sys.executable, "-I", "-S", "-c", _CHILD_SCRIPT],
@@ -151,28 +288,96 @@ def evaluate_python_response(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return False, f"timeout: Execution exceeded {timeout_seconds:g} second timeout"
+        return EvaluationResult.failure(
+            "timeout",
+            f"timeout: Execution exceeded {timeout_seconds:g} second timeout"
+        )
     except OSError as exc:
-        return False, f"infrastructure_error: Could not start evaluation subprocess: {exc}"
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Could not start evaluation subprocess: {exc}"
+        )
 
+    # ENFORCE: Non-zero exit code is always infrastructure_error
+    if completed.returncode != 0:
+        stderr_info = completed.stderr.strip() or "(no stderr)"
+        stdout_info = completed.stdout.strip()[:200] if completed.stdout.strip() else "(no stdout)"
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Subprocess exited with code {completed.returncode}. "
+            f"Stdout: {stdout_info}. Stderr: {stderr_info}"
+        )
+
+    # Check for empty output
+    if not completed.stdout.strip():
+        stderr_info = completed.stderr.strip() or "(no stderr)"
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Subprocess produced no output despite exit code 0. Stderr: {stderr_info}"
+        )
+
+    # Parse JSON response
     try:
         result = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        detail = completed.stderr.strip() or f"Evaluator exited with code {completed.returncode}"
-        return False, f"execution_error: {detail}"
+    except json.JSONDecodeError as exc:
+        stdout_snippet = completed.stdout[:200]
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Subprocess output is not valid JSON: {exc}. Output: {stdout_snippet}"
+        )
 
+    # Check protocol structure
+    if not isinstance(result, dict):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Subprocess output is not a JSON object: {type(result).__name__}"
+        )
+
+    # Handle model execution error
     if "error" in result:
-        return False, f"execution_error: {result['error']}"
+        if not isinstance(result["error"], str):
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: Subprocess error field is not a string: {type(result['error']).__name__}"
+            )
+        return EvaluationResult.failure("execution_error", f"execution_error: {result['error']}")
 
-    passed = result.get("passed")
-    if not isinstance(passed, list) or len(passed) != len(test_spec["cases"]):
-        return False, "infrastructure_error: Evaluator returned malformed test results"
+    # Handle test results
+    if "passed" not in result:
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            "infrastructure_error: Subprocess output missing required 'passed' field"
+        )
+
+    passed = result["passed"]
+    if not isinstance(passed, list):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Subprocess 'passed' field is not a list: {type(passed).__name__}"
+        )
+
+    if len(passed) != len(test_spec["cases"]):
+        return EvaluationResult.failure(
+            "infrastructure_error",
+            f"infrastructure_error: Subprocess returned {len(passed)} results but expected {len(test_spec['cases'])}"
+        )
+
+    # Validate all elements are boolean
+    for i, p in enumerate(passed):
+        if not isinstance(p, bool):
+            return EvaluationResult.failure(
+                "infrastructure_error",
+                f"infrastructure_error: Test result {i} is not a boolean: {type(p).__name__}"
+            )
 
     if all(passed):
-        return True, None
+        return EvaluationResult.success()
     else:
         failed_count = sum(1 for p in passed if not p)
-        return False, f"wrong_answer: {failed_count} of {len(passed)} test case(s) failed"
+        return EvaluationResult.failure(
+            "wrong_answer",
+            f"wrong_answer: {failed_count} of {len(passed)} test case(s) failed"
+        )
 
 
 def _validate_and_extract_source(source: str, expected_function_name: str) -> tuple[str, str | None]:

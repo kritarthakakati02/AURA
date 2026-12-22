@@ -29,7 +29,7 @@ def test_build_result_row_stores_original_prompt() -> None:
     }
 
     # The enhanced prompt that was sent to Ollama
-    inference_prompt = build_coding_prompt(question)
+    inference_prompt, _ = build_coding_prompt(question)
 
     result = Mock()
     result.status = "success"
@@ -46,7 +46,7 @@ def test_build_result_row_stores_original_prompt() -> None:
         "eval_duration_ns": 300,
     }
 
-    row = build_result_row("test-model", question, inference_prompt, result, 2.0)
+    row = build_result_row("test-model", question, inference_prompt, result, 2.0, True, "signature_added")
 
     # The stored prompt should be the ORIGINAL question prompt
     assert row["prompt"] == "Write a function to add two numbers."
@@ -54,6 +54,10 @@ def test_build_result_row_stores_original_prompt() -> None:
     assert row["inference_prompt"] == inference_prompt
     assert "exact signature" in row["inference_prompt"].lower()
     assert "def add_numbers" in row["inference_prompt"]
+    # New fields
+    assert row["prompt_enhanced"] is True
+    assert row["enhancement_reason"] == "signature_added"
+    assert row["error_category"] == ""
 
 
 def test_coding_prompt_enhancement() -> None:
@@ -67,11 +71,12 @@ def test_coding_prompt_enhancement() -> None:
         }
     }
 
-    enhanced_coding = build_coding_prompt(coding_question)
+    enhanced_coding, reason = build_coding_prompt(coding_question)
 
     # Coding should be enhanced
     assert "exact signature" in enhanced_coding.lower()
     assert "def add_numbers" in enhanced_coding
+    assert reason == "signature_added"
 
 
 def test_math_prompt_unchanged() -> None:
@@ -82,10 +87,11 @@ def test_math_prompt_unchanged() -> None:
         "expected_answer": 4
     }
 
-    enhanced_math = build_coding_prompt(math_question)
+    enhanced_math, reason = build_coding_prompt(math_question)
 
     # Math should NOT be enhanced
     assert enhanced_math == "What is 2 + 2?"
+    assert reason == "missing_signature_data"
 
 
 def test_prompt_builder_preserves_original_prompt() -> None:
@@ -100,13 +106,14 @@ def test_prompt_builder_preserves_original_prompt() -> None:
         }
     }
 
-    enhanced = build_coding_prompt(question)
+    enhanced, reason = build_coding_prompt(question)
 
     # Original wording preserved
     assert "Write a Python function to calculate factorial of n." in enhanced
     # Enhancement added
     assert "Implement a Python function with this exact signature:" in enhanced
-    assert "def factorial(n)" in enhanced
+    assert "def factorial(a)" in enhanced
+    assert reason == "signature_added"
 
 
 def test_question_ids_filter() -> None:
@@ -440,6 +447,8 @@ def test_math_prompt_sent_unchanged() -> None:
             assert len(rows) == 1
             assert rows[0]["prompt"] == "What is 2+2?"
             assert rows[0]["inference_prompt"] == "What is 2+2?"
+            assert rows[0]["prompt_enhanced"] == "False"
+            assert rows[0]["enhancement_reason"] == "missing_signature_data"
 
         finally:
             if output_path.exists():
@@ -497,6 +506,8 @@ def test_coding_prompt_inference_prompt_different() -> None:
             assert "def add_numbers" in rows[0]["inference_prompt"]
             # They should be different
             assert rows[0]["prompt"] != rows[0]["inference_prompt"]
+            assert rows[0]["prompt_enhanced"] == "True"
+            assert rows[0]["enhancement_reason"] == "signature_added"
 
         finally:
             if output_path.exists():

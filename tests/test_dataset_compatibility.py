@@ -109,5 +109,5 @@ def test_mocked_run_writes_canonical_ids_for_both_schemas(tmp_path: Path) -> Non
     with output_path.open("r", encoding="utf-8", newline="") as result_file:
         rows = list(csv.DictReader(result_file))
     assert [row["question_id"] for row in rows] == ["legacy_math_01", "mbpp_0901"]
-    assert [row["correct"] for row in rows] == ["True", "True"]
+    assert [row["correct"] for row in rows] == ["true", "true"]
     assert [row["evaluation_type"] for row in rows] == ["exact_numeric", "python_tests"]

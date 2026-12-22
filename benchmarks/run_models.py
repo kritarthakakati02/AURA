@@ -11,7 +11,7 @@ from typing import Any
 
 from app.inference import InferenceResult, OllamaClient
 from benchmarks.dataset import DEFAULT_DATASET_PATH, canonical_question_id, load_dataset
-from benchmarks.evaluate import evaluate_response
+from benchmarks.evaluate_v2 import evaluate_response
 from benchmarks.prompt_builder import build_coding_prompt
 
 logger = logging.getLogger(__name__)
@@ -21,11 +21,13 @@ RESULT_COLUMNS = [
     "inference_prompt", "response", "status", "correct", "evaluation_error", "wall_clock_seconds",
     "prompt_tokens", "generated_tokens", "total_duration_ns", "load_duration_ns",
     "prompt_eval_duration_ns", "eval_duration_ns", "error_type", "error_message",
+    "prompt_enhanced", "enhancement_reason", "error_category",
 ]
 
 
 def build_result_row(
-    model: str, question: dict[str, Any], inference_prompt: str, result: InferenceResult, code_timeout: float
+    model: str, question: dict[str, Any], inference_prompt: str, result: InferenceResult, code_timeout: float,
+    prompt_enhanced: bool = False, enhancement_reason: str = ""
 ) -> dict[str, Any]:
     """Build result row for CSV output.
 
@@ -35,10 +37,15 @@ def build_result_row(
         inference_prompt: The actual prompt sent to Ollama (may be enhanced for coding tasks)
         result: Inference result from Ollama
         code_timeout: Timeout for code evaluation
+        prompt_enhanced: Whether the prompt was enhanced
+        enhancement_reason: Reason for enhancement (if enhanced)
 
     Note:
     - 'prompt' field stores the original question prompt for traceability
     - 'inference_prompt' field stores what was actually sent to Ollama
+    - 'prompt_enhanced': Whether prompt was enhanced (bool)
+    - 'enhancement_reason': Reason for enhancement audit trail
+    - 'error_category': Structured error category from evaluation
     """
     row: dict[str, Any] = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -52,16 +59,26 @@ def build_result_row(
         "status": result.status,
         "correct": "",
         "evaluation_error": "",
+        "prompt_enhanced": prompt_enhanced,
+        "enhancement_reason": enhancement_reason,
+        "error_category": "",
         **{key: value for key, value in result.to_dict().items() if key != "model" and key != "response" and key != "status"},
     }
     if result.status == "success" and result.response is not None:
         try:
-            correct, error = evaluate_response(question, result.response, code_timeout)
-            row["correct"] = correct
-            row["evaluation_error"] = error or ""
+            correct, error_category, error_message = evaluate_response(question, result.response, code_timeout)
+            # Store blank for infrastructure errors (not False), True/False for others
+            if error_category == "infrastructure_error":
+                row["correct"] = ""  # Blank for infrastructure errors
+            else:
+                row["correct"] = str(correct).lower()  # "true" or "false"
+            row["evaluation_error"] = error_message or ""
+            row["error_category"] = error_category or ""
         except Exception as exc:
             logger.exception("Evaluation failed for %s / %s", model, canonical_question_id(question))
             row["evaluation_error"] = f"{type(exc).__name__}: {exc}"
+            row["error_category"] = "infrastructure_error"
+            row["correct"] = ""
     return row
 
 
@@ -128,14 +145,25 @@ def run_benchmark(
             for question in questions:
                 # Use enhanced prompt for coding tasks, original prompt for math
                 inference_prompt = question["prompt"]
+                prompt_enhanced = False
+                enhancement_reason = ""
                 if question.get("evaluation_type") == "python_tests":
-                    inference_prompt = build_coding_prompt(question)
+                    enhanced_prompt, reason = build_coding_prompt(question)
+                    if enhanced_prompt != inference_prompt:
+                        inference_prompt = enhanced_prompt
+                        prompt_enhanced = True
+                    enhancement_reason = reason
+                else:
+                    # For non-coding tasks, still get the enhancement reason for audit trail
+                    _, reason = build_coding_prompt(question)
+                    enhancement_reason = reason
 
                 # Generate response with the (possibly enhanced) prompt
                 result = client.generate(model, inference_prompt)
 
                 # Build row (stores both original and inference prompts)
-                writer.writerow(build_result_row(model, question, inference_prompt, result, code_timeout))
+                writer.writerow(build_result_row(model, question, inference_prompt, result, code_timeout,
+                                                prompt_enhanced, enhancement_reason))
                 result_file.flush()
                 logger.info("%s %s: %s", model, canonical_question_id(question), result.status)
     return output_path

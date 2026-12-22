@@ -20,6 +20,7 @@ from __future__ import annotations
 import pytest
 
 from benchmarks.code_eval_v2 import evaluate_python_response, extract_python_source
+from benchmarks.evaluation_result import EvaluationResult
 
 
 def test_correct_function_in_python_fence() -> None:
@@ -42,9 +43,10 @@ This function adds two numbers."""
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_correct_function_with_example_calls() -> None:
@@ -68,9 +70,10 @@ result = is_even(10)
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_correct_function_with_prose() -> None:
@@ -98,9 +101,10 @@ This iterative approach is efficient for small values of n."""
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_correct_function_with_helper() -> None:
@@ -125,9 +129,10 @@ def sum_squares(numbers):
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_missing_expected_function() -> None:
@@ -142,11 +147,11 @@ def wrong_name(a, b):
         "cases": [{"args": [2, 3], "expected": 5}]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is False
-    assert error is not None
-    assert error.startswith("function_name_mismatch:")
-    assert "add_numbers" in error
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "function_name_mismatch"
+    assert "add_numbers" in result.error_message
 
 
 def test_function_with_wrong_name() -> None:
@@ -161,11 +166,11 @@ def my_sum(a, b):
         "cases": [{"args": [2, 3], "expected": 5}]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is False
-    assert error is not None
-    assert "function_name_mismatch" in error
-    assert "my_sum" in error
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "function_name_mismatch"
+    assert "my_sum" in result.error_message
 
 
 def test_syntax_error() -> None:
@@ -180,10 +185,10 @@ def broken(n)
         "cases": [{"args": [1], "expected": 2}]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is False
-    assert error is not None
-    assert error.startswith("syntax_error:")
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "syntax_error"
 
 
 def test_incorrect_output() -> None:
@@ -201,11 +206,11 @@ def add_numbers(a, b):
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is False
-    assert error is not None
-    assert error.startswith("wrong_answer:")
-    assert "test case" in error
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "wrong_answer"
+    assert "test case" in result.error_message
 
 
 def test_unsupported_import() -> None:
@@ -227,12 +232,11 @@ def get_env(key):
         "cases": [{"args": ["PATH"], "expected": ""}]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is False
-    assert error is not None
-    # The import is discarded, but os.getenv call is detected as unsupported
-    assert "unsupported_syntax" in error
-    assert "call" in error.lower() or "approved" in error.lower()
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "unsupported_syntax"
+    assert "call" in result.error_message.lower() or "approved" in result.error_message.lower()
 
 
 def test_unsupported_attribute_access() -> None:
@@ -244,14 +248,14 @@ def dangerous(obj):
 
     test_spec = {
         "function_name": "dangerous",
-        "cases": [{"args": [42], "expected": int}]
+        "cases": [{"args": [42], "expected": "int"}]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is False
-    assert error is not None
-    assert "unsupported_syntax" in error
-    assert "__" in error
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "unsupported_syntax"
+    assert "__" in result.error_message
 
 
 def test_timeout() -> None:
@@ -268,10 +272,10 @@ def never_finishes(value):
         "cases": [{"args": [0], "expected": 0}]
     }
 
-    passed, error = evaluate_python_response(response, test_spec, timeout_seconds=0.2)
-    assert passed is False
-    assert error is not None
-    assert "timeout" in error.lower()
+    result = evaluate_python_response(response, test_spec, timeout_seconds=0.2)
+    assert result.correct is False
+    assert result.error_message is not None
+    assert result.error_category == "timeout"
 
 
 def test_valid_solution_with_permitted_features() -> None:
@@ -296,9 +300,10 @@ def remove_duplicates(items):
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_string_methods_allowed() -> None:
@@ -316,9 +321,10 @@ def normalize(text):
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_list_comprehension_allowed() -> None:
@@ -336,9 +342,10 @@ def squares(numbers):
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_extraction_prefers_python_labeled_blocks() -> None:
@@ -394,9 +401,10 @@ def process_list(items):
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
-    assert passed is True
-    assert error is None
+    result = evaluate_python_response(response, test_spec)
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None
 
 
 def test_realistic_mbpp_response() -> None:
@@ -436,7 +444,8 @@ print(largest_divisible_subset(nums))
         ]
     }
 
-    passed, error = evaluate_python_response(response, test_spec)
+    result = evaluate_python_response(response, test_spec)
     # This should pass now - example calls are stripped during validation
-    assert passed is True
-    assert error is None
+    assert result.correct is True
+    assert result.error_category is None
+    assert result.error_message is None

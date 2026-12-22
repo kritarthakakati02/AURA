@@ -26,11 +26,11 @@ _NUMBER_PATTERN = re.compile(r"[-+]?\d+(?:\.\d+)?(?:\s*/\s*[-+]?\d+)?")
 
 def evaluate_response(
     question: dict[str, Any], response: str, code_timeout: float = 2.0
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, str | None]:
     """Evaluate one successful model response without using an LLM judge.
 
     Returns:
-        (correct: bool, error_detail: str | None)
+        (correct: bool, error_category: str | None, error_message: str | None)
 
         For coding tasks, error_detail is categorized:
         - "syntax_error: ..."
@@ -45,10 +45,11 @@ def evaluate_response(
     if question["evaluation_type"] == "exact_numeric":
         actual = _extract_fraction(response)
         expected = _as_fraction(question["expected_answer"])
-        return actual is not None and actual == expected, None if actual is not None else "No numeric answer found"
+        return actual is not None and actual == expected, None, None if actual is not None else ("No numeric answer found",)
     if question["evaluation_type"] == "python_tests":
-        return evaluate_python_response(response, question["test_spec"], code_timeout)
-    return False, f"Unsupported evaluation type: {question['evaluation_type']}"
+        result = evaluate_python_response(response, question["test_spec"], code_timeout)
+        return result.correct, result.error_category, result.error_message
+    return False, None, f"Unsupported evaluation type: {question['evaluation_type']}"
 
 
 def _extract_fraction(response: str) -> Fraction | None:
@@ -88,8 +89,8 @@ def summarize_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
         ]
         attempts = len(selected)
         valid = [row for row in selected if row.get("status") == "success"]
-        evaluated = [row for row in valid if row.get("correct", "").lower() in {"true", "false"}]
-        correct_count = sum(row["correct"].lower() == "true" for row in evaluated)
+        evaluated = [row for row in valid if row.get("correct", "").strip().lower() in {"true", "false"}]
+        correct_count = sum(row["correct"].strip().lower() == "true" for row in evaluated)
         latencies = _numbers(row.get("wall_clock_seconds") for row in selected)
         generated_tokens = _numbers(row.get("generated_tokens") for row in valid)
         output.append({
@@ -106,6 +107,7 @@ def summarize_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
             "average_generated_tokens": statistics.mean(generated_tokens) if generated_tokens else "",
             "failure_rate": (attempts - len(valid)) / attempts if attempts else "",
             "paired_disagreement_rate": _paired_disagreement(rows, category),
+            "infrastructure_errors": len(valid) - len(evaluated),
         })
     return output
 
@@ -129,26 +131,45 @@ def _percentile_95(values: list[float]) -> float | str:
     return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
 
 
-def _paired_disagreement(rows: list[dict[str, str]], category: str) -> float | str:
-    by_question: dict[str, dict[str, bool]] = {}
+def _paired_disagreement(rows: list[dict[str, str]], category: str) -> tuple[float, int] | tuple[str, int]:
+    """Calculate paired correctness disagreement rate.
+
+    Deduplication happens BEFORE status filtering:
+    - Keep the LAST attempt per (question_id, model) regardless of its status
+    - Then retain only attempts that were successful with a valid correctness value
+    - A later success/failure overrides any earlier attempt for the same model/question
+
+    Returns:
+        (disagreement_rate, comparable_count) where comparable_count is the number of questions
+        with >= 2 models having valid outcomes. Returns ("", 0) if no question has >= 2 models.
+    """
+    # 1. Store the LAST row per (question_id, model) regardless of status or correctness
+    by_question_model: dict[tuple[str, str], dict[str, str]] = {}
     for row in rows:
         if category != "all" and row.get("category") != category:
             continue
         question_id = row.get("question_id", "")
         model = row.get("model", "")
-        correctness = row.get("correct", "").lower()
-        if (
-            row.get("status") == "success"
-            and correctness in {"true", "false"}
-            and question_id
-            and model
-        ):
+        if not question_id or not model:
+            continue
+        by_question_model[(question_id, model)] = row
+
+    # 2. Only after deduplication, keep successful attempts with valid correctness
+    by_question: dict[str, dict[str, bool]] = {}
+    for (question_id, model), row in by_question_model.items():
+        if row.get("status") != "success":
+            continue
+        correctness = row.get("correct", "").strip().lower()
+        if correctness in {"true", "false"}:
             by_question.setdefault(question_id, {})[model] = correctness == "true"
+
+    # 3. Count disagreements among questions with >= 2 models having valid outcomes
     pairs = [outcomes for outcomes in by_question.values() if len(outcomes) >= 2]
+    comparable_count = len(pairs)
     if not pairs:
-        return ""
+        return ("", comparable_count)
     disagreements = sum(len(set(outcomes.values())) > 1 for outcomes in pairs)
-    return disagreements / len(pairs)
+    return (disagreements / len(pairs), comparable_count)
 
 
 def evaluate_file(input_path: Path, output_dir: Path) -> tuple[Path, Path]:
