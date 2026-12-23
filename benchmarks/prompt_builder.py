@@ -243,15 +243,19 @@ def _count_parameters(params_str: str) -> int | None:
             current_param = []
             trailing_comma = True  # Remember comma may be trailing
         else:
+            # Only reset trailing_comma if char is not whitespace;
+            # this preserves the trailing-comma flag when whitespace
+            # follows a trailing comma (e.g. "a, " or "a,  ")
+            if not char.isspace():
+                trailing_comma = False
             current_param.append(char)
-            trailing_comma = False
 
     # Handle last parameter
     param = ''.join(current_param).strip()
     if param:
         params.append(param)
     elif trailing_comma:
-        # Trailing comma with no parameter after it
+        # Trailing comma with no parameter after it (or only whitespace)
         return None
 
     # Check for unclosed strings or brackets

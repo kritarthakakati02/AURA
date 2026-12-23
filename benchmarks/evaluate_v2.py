@@ -45,7 +45,9 @@ def evaluate_response(
     if question["evaluation_type"] == "exact_numeric":
         actual = _extract_fraction(response)
         expected = _as_fraction(question["expected_answer"])
-        return actual is not None and actual == expected, None, None if actual is not None else ("No numeric answer found",)
+        if actual is None:
+            return False, None, "No numeric answer found"
+        return actual == expected, None, None
     if question["evaluation_type"] == "python_tests":
         result = evaluate_python_response(response, question["test_spec"], code_timeout)
         return result.correct, result.error_category, result.error_message
@@ -89,7 +91,9 @@ def summarize_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
         ]
         attempts = len(selected)
         valid = [row for row in selected if row.get("status") == "success"]
-        evaluated = [row for row in valid if row.get("correct", "").strip().lower() in {"true", "false"}]
+        evaluated = [row for row in valid
+            if row.get("error_category") != "infrastructure_error"
+            and row.get("correct", "").strip().lower() in {"true", "false"}]
         correct_count = sum(row["correct"].strip().lower() == "true" for row in evaluated)
         latencies = _numbers(row.get("wall_clock_seconds") for row in selected)
         generated_tokens = _numbers(row.get("generated_tokens") for row in valid)
@@ -107,7 +111,9 @@ def summarize_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
             "average_generated_tokens": statistics.mean(generated_tokens) if generated_tokens else "",
             "failure_rate": (attempts - len(valid)) / attempts if attempts else "",
             "paired_disagreement_rate": _paired_disagreement(rows, category),
-            "infrastructure_errors": len(valid) - len(evaluated),
+            "infrastructure_errors": sum(
+    row.get("error_category") == "infrastructure_error"
+    for row in valid),
         })
     return output
 
@@ -157,7 +163,7 @@ def _paired_disagreement(rows: list[dict[str, str]], category: str) -> tuple[flo
     # 2. Only after deduplication, keep successful attempts with valid correctness
     by_question: dict[str, dict[str, bool]] = {}
     for (question_id, model), row in by_question_model.items():
-        if row.get("status") != "success":
+        if row.get("status") != "success" or row.get("error_category") == "infrastructure_error":
             continue
         correctness = row.get("correct", "").strip().lower()
         if correctness in {"true", "false"}:
@@ -187,7 +193,7 @@ def evaluate_file(input_path: Path, output_dir: Path) -> tuple[Path, Path]:
     columns = [
         "model", "category", "attempts", "valid_responses", "evaluated_responses", "correct",
         "accuracy", "average_latency_seconds", "median_latency_seconds", "p95_latency_seconds",
-        "average_generated_tokens", "failure_rate", "paired_disagreement_rate",
+        "average_generated_tokens", "failure_rate", "paired_disagreement_rate", "infrastructure_errors",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as summary_file:
         writer = csv.DictWriter(summary_file, fieldnames=columns)
