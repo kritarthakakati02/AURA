@@ -76,68 +76,9 @@ def _as_fraction(value: Any) -> Fraction:
     return Fraction(str(value).strip())
 
 
-def summarize_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
-    """Calculate per-model/category metrics and paired correctness disagreement."""
-    models = sorted({row.get("model", "") for row in rows if row.get("model")})
-    categories = sorted({row.get("category", "") for row in rows if row.get("category")})
-    group_keys = [(model, category) for model in models for category in ["all", *categories]]
-    output: list[dict[str, Any]] = []
-
-    for model, category in group_keys:
-        selected = [
-            row for row in rows
-            if row.get("model") == model
-            and (category == "all" or row.get("category") == category)
-        ]
-        attempts = len(selected)
-        valid = [row for row in selected if row.get("status") == "success"]
-        evaluated = [row for row in valid
-            if row.get("error_category") != "infrastructure_error"
-            and row.get("correct", "").strip().lower() in {"true", "false"}]
-        correct_count = sum(row["correct"].strip().lower() == "true" for row in evaluated)
-        latencies = _numbers(row.get("wall_clock_seconds") for row in selected)
-        generated_tokens = _numbers(row.get("generated_tokens") for row in valid)
-        output.append({
-            "model": model,
-            "category": category,
-            "attempts": attempts,
-            "valid_responses": len(valid),
-            "evaluated_responses": len(evaluated),
-            "correct": correct_count,
-            "accuracy": correct_count / len(evaluated) if evaluated else "",
-            "average_latency_seconds": statistics.mean(latencies) if latencies else "",
-            "median_latency_seconds": statistics.median(latencies) if latencies else "",
-            "p95_latency_seconds": _percentile_95(latencies),
-            "average_generated_tokens": statistics.mean(generated_tokens) if generated_tokens else "",
-            "failure_rate": (attempts - len(valid)) / attempts if attempts else "",
-            "paired_disagreement_rate": _paired_disagreement(rows, category),
-            "infrastructure_errors": sum(
-    row.get("error_category") == "infrastructure_error"
-    for row in valid),
-        })
-    return output
-
-
-def _numbers(values: Any) -> list[float]:
-    parsed: list[float] = []
-    for value in values:
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(number):
-            parsed.append(number)
-    return parsed
-
-
-def _percentile_95(values: list[float]) -> float | str:
-    if not values:
-        return ""
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
-
-
-def _paired_disagreement(rows: list[dict[str, str]], category: str) -> tuple[float, int] | tuple[str, int]:
+def _calculate_paired_disagreement(
+    rows: list[dict[str, str]], category: str
+) -> tuple[float | str, int]:
     """Calculate paired correctness disagreement rate.
 
     Deduplication happens BEFORE status filtering:
@@ -178,6 +119,99 @@ def _paired_disagreement(rows: list[dict[str, str]], category: str) -> tuple[flo
     return (disagreements / len(pairs), comparable_count)
 
 
+def _paired_disagreement(rows: list[dict[str, str]], category: str) -> tuple[float | str, int]:
+    """Backward-compatible wrapper for paired disagreement calculation.
+
+    Returns:
+        (disagreement_rate, comparable_count) tuple.
+    """
+    return _calculate_paired_disagreement(rows, category)
+
+
+def summarize_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Calculate per-model/category metrics and paired correctness disagreement.
+
+    Paired disagreement metrics (paired_disagreement_rate, paired_comparable_questions)
+    are cross-model, category-level statistics. They are repeated across all model rows
+    within the same category (and in the "all" category) for CSV compatibility. The
+    paired disagreement rate measures the fraction of questions where at least two
+    distinct models have valid evaluated outcomes and disagree on correctness.
+    """
+    models = sorted({row.get("model", "") for row in rows if row.get("model")})
+    categories = sorted({row.get("category", "") for row in rows if row.get("category")})
+    group_keys = [(model, category) for model in models for category in ["all", *categories]]
+    output: list[dict[str, Any]] = []
+
+    for model, category in group_keys:
+        selected = [
+            row for row in rows
+            if row.get("model") == model
+            and (category == "all" or row.get("category") == category)
+        ]
+        attempts = len(selected)
+        # Inference failures: unsuccessful model requests (status != "success")
+        valid = [row for row in selected if row.get("status") == "success"]
+        inference_failures = attempts - len(valid)
+        # Evaluation infrastructure errors: successful inference requests
+        # whose evaluation failed due to infrastructure problems
+        eval_infrastructure_errors = sum(
+            row.get("error_category") == "infrastructure_error"
+            for row in valid
+        )
+        # Evaluated responses: successful inference with valid correctness,
+        # excluding infrastructure errors
+        evaluated = [row for row in valid
+            if row.get("error_category") != "infrastructure_error"
+            and row.get("correct", "").strip().lower() in {"true", "false"}]
+        correct_count = sum(row["correct"].strip().lower() == "true" for row in evaluated)
+        latencies = _numbers(row.get("wall_clock_seconds") for row in selected)
+        generated_tokens = _numbers(row.get("generated_tokens") for row in valid)
+
+        disagreement_rate, comparable_questions = _calculate_paired_disagreement(rows, category)
+
+        output.append({
+            "model": model,
+            "category": category,
+            "attempts": attempts,
+            "valid_responses": len(valid),
+            "evaluated_responses": len(evaluated),
+            "correct": correct_count,
+            "accuracy": correct_count / len(evaluated) if evaluated else "",
+            "average_latency_seconds": statistics.mean(latencies) if latencies else "",
+            "median_latency_seconds": statistics.median(latencies) if latencies else "",
+            "p95_latency_seconds": _percentile_95(latencies),
+            "average_generated_tokens": statistics.mean(generated_tokens) if generated_tokens else "",
+            "inference_failures": inference_failures,
+            "inference_failure_rate": inference_failures / attempts if attempts else "",
+            "eval_infrastructure_errors": eval_infrastructure_errors,
+            "eval_infrastructure_error_rate": eval_infrastructure_errors / len(valid) if valid else "",
+            "infrastructure_errors": eval_infrastructure_errors,  # backward compatibility
+            "failure_rate": inference_failures / attempts if attempts else "",  # backward compatibility
+            "paired_disagreement_rate": disagreement_rate,
+            "paired_comparable_questions": comparable_questions,
+        })
+    return output
+
+
+def _numbers(values: Any) -> list[float]:
+    parsed: list[float] = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            parsed.append(number)
+    return parsed
+
+
+def _percentile_95(values: list[float]) -> float | str:
+    if not values:
+        return ""
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
+
+
 def evaluate_file(input_path: Path, output_dir: Path) -> tuple[Path, Path]:
     """Read raw benchmark CSV and write machine-readable and readable summaries."""
     try:
@@ -193,7 +227,9 @@ def evaluate_file(input_path: Path, output_dir: Path) -> tuple[Path, Path]:
     columns = [
         "model", "category", "attempts", "valid_responses", "evaluated_responses", "correct",
         "accuracy", "average_latency_seconds", "median_latency_seconds", "p95_latency_seconds",
-        "average_generated_tokens", "failure_rate", "paired_disagreement_rate", "infrastructure_errors",
+        "average_generated_tokens", "failure_rate", "inference_failures", "inference_failure_rate",
+        "eval_infrastructure_errors", "eval_infrastructure_error_rate",
+        "paired_disagreement_rate", "paired_comparable_questions", "infrastructure_errors",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as summary_file:
         writer = csv.DictWriter(summary_file, fieldnames=columns)
@@ -209,9 +245,12 @@ def _render_text_summary(rows: list[dict[str, Any]]) -> str:
         "AURA benchmark summary",
         "Accuracy excludes failed infrastructure requests and includes evaluated responses only.",
         "Latency includes all attempts; token averages include successful responses with token counts.",
-        "Paired correctness disagreement is the fraction of questions with at least two distinct models having valid evaluated outcomes where models disagree.",
+        "Inference failures are unsuccessful model requests (status != success).",
+        "Evaluation infrastructure errors are successful inference requests whose evaluation failed due to infrastructure problems.",
+        "Paired correctness disagreement is a cross-model, category-level metric repeated across model rows for compatibility.",
+        "It represents the fraction of questions with at least two distinct models having valid evaluated outcomes where models disagree.",
         "",
-        "model | category | accuracy | avg latency (s) | median (s) | p95 (s) | avg generated tokens | failure rate | paired disagreement",
+        "model | category | accuracy | avg latency (s) | median (s) | p95 (s) | avg generated tokens | failure rate | inference failures | eval infrastructure errors | paired disagreement | comparable questions",
     ]
     for row in rows:
         accuracy = _display_ratio(row["correct"], row["evaluated_responses"])
@@ -219,7 +258,9 @@ def _render_text_summary(rows: list[dict[str, Any]]) -> str:
             f"{row['model']} | {row['category']} | {accuracy} | "
             f"{_display(row['average_latency_seconds'])} | {_display(row['median_latency_seconds'])} | "
             f"{_display(row['p95_latency_seconds'])} | {_display(row['average_generated_tokens'])} | "
-            f"{_display(row['failure_rate'])} | {_display(row['paired_disagreement_rate'])}"
+            f"{_display(row['failure_rate'])} | {_display(row['inference_failures'])} | "
+            f"{_display(row['eval_infrastructure_errors'])} | "
+            f"{_display(row['paired_disagreement_rate'])} | {row['paired_comparable_questions']}"
         )
     return "\n".join(lines) + "\n"
 
